@@ -45,19 +45,7 @@ func UpdateStock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.Mu.Lock()
-	item, ok := s.Stock[req.Product]
-	if !ok {
-		s.Stock[req.Product] = &store.StockItem{
-			Product:   req.Product,
-			Quantity:  req.Quantity,
-			UpdatedAt: time.Now(),
-		}
-	} else {
-		item.Quantity = req.Quantity
-		item.UpdatedAt = time.Now()
-	}
-	s.Mu.Unlock()
+	s.SetStock(req.Product, req.Quantity)
 
 	// Publish StockUpdated event to MOC bus (async, non-blocking)
 	eventbus.Global().Publish(eventbus.EventStockUpdated, map[string]interface{}{
@@ -115,8 +103,8 @@ func Status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":      status,
 		"online":      online,
-		"crash_until": s.WarehouseCrashUntil,
-		"stock_count": len(s.Stock),
+		"crash_until": s.GetWarehouseCrashUntil(),
+		"stock_count": s.GetStockCount(),
 		"node":        "Warehouse Node",
 		"role":        "Manages regional inventory",
 	})
@@ -149,14 +137,7 @@ func RegisterEventHandlers() {
 		quantity := int(quantityF)
 
 		if product != "" && quantity > 0 {
-			s.Mu.Lock()
-			if item, exists := s.Stock[product]; exists {
-				item.Reserved += quantity
-				if item.Reserved > item.Quantity {
-					item.Reserved = item.Quantity
-				}
-			}
-			s.Mu.Unlock()
+			s.ReserveStock(product, quantity)
 		}
 		return nil
 	})

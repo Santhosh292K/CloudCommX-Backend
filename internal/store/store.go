@@ -1,6 +1,8 @@
 package store
 
 import (
+	"database/sql"
+	"encoding/json"
 	"sync"
 	"time"
 )
@@ -105,41 +107,29 @@ type LoadTestResult struct {
 // --- Global Store ---
 
 type Store struct {
-	Mu sync.RWMutex // exported so warehouse handler can use it
+	db *sql.DB
 
-	Orders    map[string]*Order
-	Stock     map[string]*StockItem
-	Shipments map[string]*Shipment
-
-	RPCCallCount    int64
-	RPCTotalLatency int64
-	RPCErrorCount   int64
-
-	MOCEventCount   int64
-	MOCTotalLatency int64
-	MOCRetryCount   int64
-	MOCDLQCount     int64
-	MOCQueueDepth   int
-
-	EventLog        []EventLogEntry
-	LoadTestResults []LoadTestResult
-
-	WarehouseOnline     bool
-	WarehouseCrashUntil time.Time
+	mu              sync.Mutex
+	rpcCallCount    int64
+	rpcTotalLatency int64
+	rpcErrorCount   int64
+	mocEventCount   int64
+	mocTotalLatency int64
+	mocRetryCount   int64
+	mocDLQCount     int64
+	mocQueueDepth   int
 }
 
-var global = &Store{
-	Orders:          make(map[string]*Order),
-	Stock:           make(map[string]*StockItem),
-	Shipments:       make(map[string]*Shipment),
-	EventLog:        make([]EventLogEntry, 0, 200),
-	LoadTestResults: make([]LoadTestResult, 0, 20),
-	WarehouseOnline: true,
+var global *Store
+
+func Init(db *sql.DB) {
+	global = &Store{db: db}
+	seedStock(db)
 }
 
 func Global() *Store { return global }
 
-func init() {
+func seedStock(db *sql.DB) {
 	products := []struct {
 		name string
 		qty  int
@@ -154,215 +144,311 @@ func init() {
 		{"Standing Desk", 30},
 	}
 	for _, p := range products {
-		global.Stock[p.name] = &StockItem{
-			Product:   p.name,
-			Quantity:  p.qty,
-			UpdatedAt: time.Now(),
-		}
+		db.Exec(
+			`INSERT INTO stock (product, quantity, reserved, updated_at) VALUES ($1, $2, 0, $3) ON CONFLICT (product) DO NOTHING`,
+			p.name, p.qty, time.Now(),
+		)
 	}
 }
 
-// --- Queue Depth Helpers (used by eventbus across package boundary) ---
-
 func (s *Store) IncrQueueDepth() {
-	s.Mu.Lock()
-	s.MOCQueueDepth++
-	s.Mu.Unlock()
+	s.mu.Lock()
+	s.mocQueueDepth++
+	s.mu.Unlock()
 }
 
 func (s *Store) DecrQueueDepth() {
-	s.Mu.Lock()
-	if s.MOCQueueDepth > 0 {
-		s.MOCQueueDepth--
+	s.mu.Lock()
+	if s.mocQueueDepth > 0 {
+		s.mocQueueDepth--
 	}
-	s.Mu.Unlock()
+	s.mu.Unlock()
 }
 
 func (s *Store) GetQueueDepth() int {
-	s.Mu.RLock()
-	defer s.Mu.RUnlock()
-	return s.MOCQueueDepth
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mocQueueDepth
 }
 
 // --- Store Methods ---
 
 func (s *Store) GetAllOrders() []*Order {
-	s.Mu.RLock()
-	defer s.Mu.RUnlock()
-	out := make([]*Order, 0, len(s.Orders))
-	for _, o := range s.Orders {
+	rows, err := s.db.Query(`SELECT id, customer_name, product, quantity, status, created_at, updated_at, rpc_latency_ms, event_published, notes FROM orders ORDER BY created_at DESC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []*Order
+	for rows.Next() {
+		o := &Order{}
+		rows.Scan(&o.ID, &o.CustomerName, &o.Product, &o.Quantity, &o.Status, &o.CreatedAt, &o.UpdatedAt, &o.RPCLatencyMs, &o.EventPublished, &o.Notes)
 		out = append(out, o)
 	}
 	return out
 }
 
 func (s *Store) GetOrder(id string) (*Order, bool) {
-	s.Mu.RLock()
-	defer s.Mu.RUnlock()
-	o, ok := s.Orders[id]
-	return o, ok
+	o := &Order{}
+	err := s.db.QueryRow(
+		`SELECT id, customer_name, product, quantity, status, created_at, updated_at, rpc_latency_ms, event_published, notes FROM orders WHERE id=$1`, id,
+	).Scan(&o.ID, &o.CustomerName, &o.Product, &o.Quantity, &o.Status, &o.CreatedAt, &o.UpdatedAt, &o.RPCLatencyMs, &o.EventPublished, &o.Notes)
+	if err != nil {
+		return nil, false
+	}
+	return o, true
 }
 
 func (s *Store) SaveOrder(o *Order) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.Orders[o.ID] = o
+	s.db.Exec(
+		`INSERT INTO orders (id, customer_name, product, quantity, status, created_at, updated_at, rpc_latency_ms, event_published, notes)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		ON CONFLICT (id) DO UPDATE SET
+			customer_name=EXCLUDED.customer_name, product=EXCLUDED.product, quantity=EXCLUDED.quantity,
+			status=EXCLUDED.status, updated_at=EXCLUDED.updated_at, rpc_latency_ms=EXCLUDED.rpc_latency_ms,
+			event_published=EXCLUDED.event_published, notes=EXCLUDED.notes`,
+		o.ID, o.CustomerName, o.Product, o.Quantity, string(o.Status),
+		o.CreatedAt, o.UpdatedAt, o.RPCLatencyMs, o.EventPublished, o.Notes,
+	)
 }
 
 func (s *Store) GetAllStock() []*StockItem {
-	s.Mu.RLock()
-	defer s.Mu.RUnlock()
-	out := make([]*StockItem, 0, len(s.Stock))
-	for _, item := range s.Stock {
+	rows, err := s.db.Query(`SELECT product, quantity, reserved, updated_at FROM stock ORDER BY product`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []*StockItem
+	for rows.Next() {
+		item := &StockItem{}
+		rows.Scan(&item.Product, &item.Quantity, &item.Reserved, &item.UpdatedAt)
 		out = append(out, item)
 	}
 	return out
 }
 
 func (s *Store) GetStock(product string) (*StockItem, bool) {
-	s.Mu.RLock()
-	defer s.Mu.RUnlock()
-	item, ok := s.Stock[product]
-	return item, ok
+	item := &StockItem{}
+	err := s.db.QueryRow(`SELECT product, quantity, reserved, updated_at FROM stock WHERE product=$1`, product).
+		Scan(&item.Product, &item.Quantity, &item.Reserved, &item.UpdatedAt)
+	if err != nil {
+		return nil, false
+	}
+	return item, true
 }
 
 func (s *Store) UpdateStock(product string, delta int) bool {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	item, ok := s.Stock[product]
-	if !ok {
+	result, err := s.db.Exec(
+		`UPDATE stock SET quantity=quantity+$1, updated_at=$2 WHERE product=$3 AND quantity+$1 >= 0`,
+		delta, time.Now(), product,
+	)
+	if err != nil {
 		return false
 	}
-	if item.Quantity+delta < 0 {
-		return false
-	}
-	item.Quantity += delta
-	item.UpdatedAt = time.Now()
-	return true
+	n, _ := result.RowsAffected()
+	return n > 0
+}
+
+func (s *Store) SetStock(product string, quantity int) {
+	s.db.Exec(
+		`INSERT INTO stock (product, quantity, reserved, updated_at) VALUES ($1, $2, 0, $3)
+		ON CONFLICT (product) DO UPDATE SET quantity=EXCLUDED.quantity, updated_at=EXCLUDED.updated_at`,
+		product, quantity, time.Now(),
+	)
+}
+
+func (s *Store) ReserveStock(product string, quantity int) {
+	s.db.Exec(
+		`UPDATE stock SET reserved=LEAST(reserved+$1, quantity) WHERE product=$2`,
+		quantity, product,
+	)
+}
+
+func (s *Store) GetStockCount() int {
+	var n int
+	s.db.QueryRow(`SELECT COUNT(*) FROM stock`).Scan(&n)
+	return n
 }
 
 func (s *Store) GetAllShipments() []*Shipment {
-	s.Mu.RLock()
-	defer s.Mu.RUnlock()
-	out := make([]*Shipment, 0, len(s.Shipments))
-	for _, sh := range s.Shipments {
+	rows, err := s.db.Query(`SELECT id, order_id, customer_name, product, quantity, status, dispatched_at, delivered_at, tracking_events, eventual_consistency_delay FROM shipments ORDER BY dispatched_at DESC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []*Shipment
+	for rows.Next() {
+		sh := &Shipment{}
+		var trackingJSON []byte
+		var deliveredAt sql.NullTime
+		rows.Scan(&sh.ID, &sh.OrderID, &sh.CustomerName, &sh.Product, &sh.Quantity, &sh.Status, &sh.DispatchedAt, &deliveredAt, &trackingJSON, &sh.EventualConsistencyDelay)
+		if deliveredAt.Valid {
+			sh.DeliveredAt = &deliveredAt.Time
+		}
+		json.Unmarshal(trackingJSON, &sh.TrackingEvents)
 		out = append(out, sh)
 	}
 	return out
 }
 
 func (s *Store) GetShipment(id string) (*Shipment, bool) {
-	s.Mu.RLock()
-	defer s.Mu.RUnlock()
-	sh, ok := s.Shipments[id]
-	return sh, ok
+	sh := &Shipment{}
+	var trackingJSON []byte
+	var deliveredAt sql.NullTime
+	err := s.db.QueryRow(
+		`SELECT id, order_id, customer_name, product, quantity, status, dispatched_at, delivered_at, tracking_events, eventual_consistency_delay FROM shipments WHERE id=$1`, id,
+	).Scan(&sh.ID, &sh.OrderID, &sh.CustomerName, &sh.Product, &sh.Quantity, &sh.Status, &sh.DispatchedAt, &deliveredAt, &trackingJSON, &sh.EventualConsistencyDelay)
+	if err != nil {
+		return nil, false
+	}
+	if deliveredAt.Valid {
+		sh.DeliveredAt = &deliveredAt.Time
+	}
+	json.Unmarshal(trackingJSON, &sh.TrackingEvents)
+	return sh, true
 }
 
 func (s *Store) SaveShipment(sh *Shipment) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.Shipments[sh.ID] = sh
+	trackingJSON, _ := json.Marshal(sh.TrackingEvents)
+	s.db.Exec(
+		`INSERT INTO shipments (id, order_id, customer_name, product, quantity, status, dispatched_at, delivered_at, tracking_events, eventual_consistency_delay)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		ON CONFLICT (id) DO UPDATE SET
+			order_id=EXCLUDED.order_id, customer_name=EXCLUDED.customer_name, product=EXCLUDED.product,
+			quantity=EXCLUDED.quantity, status=EXCLUDED.status, dispatched_at=EXCLUDED.dispatched_at,
+			delivered_at=EXCLUDED.delivered_at, tracking_events=EXCLUDED.tracking_events,
+			eventual_consistency_delay=EXCLUDED.eventual_consistency_delay`,
+		sh.ID, sh.OrderID, sh.CustomerName, sh.Product, sh.Quantity, string(sh.Status),
+		sh.DispatchedAt, sh.DeliveredAt, trackingJSON, sh.EventualConsistencyDelay,
+	)
 }
 
 func (s *Store) IsWarehouseOnline() bool {
-	s.Mu.RLock()
-	defer s.Mu.RUnlock()
-	if time.Now().Before(s.WarehouseCrashUntil) {
+	var online bool
+	var crashUntil time.Time
+	err := s.db.QueryRow(`SELECT online, crash_until FROM warehouse_state WHERE id=1`).Scan(&online, &crashUntil)
+	if err != nil {
+		return true
+	}
+	if time.Now().Before(crashUntil) {
 		return false
 	}
-	return s.WarehouseOnline
+	return online
 }
 
 func (s *Store) SimulateWarehouseCrash(duration time.Duration) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.WarehouseCrashUntil = time.Now().Add(duration)
-	s.WarehouseOnline = false
+	s.db.Exec(`UPDATE warehouse_state SET online=false, crash_until=$1 WHERE id=1`, time.Now().Add(duration))
 }
 
 func (s *Store) RecoverWarehouse() {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.WarehouseOnline = true
-	s.WarehouseCrashUntil = time.Time{}
+	s.db.Exec(`UPDATE warehouse_state SET online=true, crash_until=NOW() WHERE id=1`)
+}
+
+func (s *Store) GetWarehouseCrashUntil() time.Time {
+	var crashUntil time.Time
+	s.db.QueryRow(`SELECT crash_until FROM warehouse_state WHERE id=1`).Scan(&crashUntil)
+	return crashUntil
 }
 
 func (s *Store) RecordRPCCall(latencyMs int64, success bool) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.RPCCallCount++
-	s.RPCTotalLatency += latencyMs
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rpcCallCount++
+	s.rpcTotalLatency += latencyMs
 	if !success {
-		s.RPCErrorCount++
+		s.rpcErrorCount++
 	}
 }
 
 func (s *Store) RecordMOCEvent(latencyMs int64, retry bool, dlq bool) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.MOCEventCount++
-	s.MOCTotalLatency += latencyMs
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mocEventCount++
+	s.mocTotalLatency += latencyMs
 	if retry {
-		s.MOCRetryCount++
+		s.mocRetryCount++
 	}
 	if dlq {
-		s.MOCDLQCount++
+		s.mocDLQCount++
 	}
 }
 
-func (s *Store) AppendEventLog(e EventLogEntry) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.EventLog = append(s.EventLog, e)
-	if len(s.EventLog) > 200 {
-		s.EventLog = s.EventLog[len(s.EventLog)-200:]
-	}
+func (s *Store) AppendEventLog(entry EventLogEntry) {
+	s.db.Exec(
+		`INSERT INTO event_log (id, timestamp, type, event, latency_ms, success, node_from, node_to) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		entry.ID, entry.Timestamp, entry.Type, entry.Event, entry.LatencyMs, entry.Success, entry.NodeFrom, entry.NodeTo,
+	)
 }
 
-func (s *Store) AppendLoadTestResult(r LoadTestResult) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.LoadTestResults = append(s.LoadTestResults, r)
-	if len(s.LoadTestResults) > 50 {
-		s.LoadTestResults = s.LoadTestResults[len(s.LoadTestResults)-50:]
-	}
+func (s *Store) AppendLoadTestResult(result LoadTestResult) {
+	s.db.Exec(
+		`INSERT INTO load_test_results (load_level, protocol, avg_latency_ms, max_latency_ms, min_latency_ms, success_rate, throughput_rps, timestamp) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		result.LoadLevel, result.Protocol, result.AvgLatencyMs, result.MaxLatencyMs, result.MinLatencyMs, result.SuccessRate, result.ThroughputRPS, result.Timestamp,
+	)
 }
 
 func (s *Store) GetMetrics() MetricsSnapshot {
-	s.Mu.RLock()
-	defer s.Mu.RUnlock()
+	s.mu.Lock()
+	rpcCount := s.rpcCallCount
+	rpcTotal := s.rpcTotalLatency
+	rpcErr := s.rpcErrorCount
+	mocCount := s.mocEventCount
+	mocTotal := s.mocTotalLatency
+	mocRetry := s.mocRetryCount
+	mocDLQ := s.mocDLQCount
+	mocQD := s.mocQueueDepth
+	s.mu.Unlock()
 
-	rpcAvg := 0.0
-	if s.RPCCallCount > 0 {
-		rpcAvg = float64(s.RPCTotalLatency) / float64(s.RPCCallCount)
+	var rpcAvg, mocAvg float64
+	if rpcCount > 0 {
+		rpcAvg = float64(rpcTotal) / float64(rpcCount)
 	}
-	mocAvg := 0.0
-	if s.MOCEventCount > 0 {
-		mocAvg = float64(s.MOCTotalLatency) / float64(s.MOCEventCount)
+	if mocCount > 0 {
+		mocAvg = float64(mocTotal) / float64(mocCount)
 	}
 
-	logs := make([]EventLogEntry, len(s.EventLog))
-	copy(logs, s.EventLog)
-	results := make([]LoadTestResult, len(s.LoadTestResults))
-	copy(results, s.LoadTestResults)
+	var totalOrders, totalShipments, totalStock int
+	s.db.QueryRow(`SELECT COUNT(*) FROM orders`).Scan(&totalOrders)
+	s.db.QueryRow(`SELECT COUNT(*) FROM shipments`).Scan(&totalShipments)
+	s.db.QueryRow(`SELECT COUNT(*) FROM stock`).Scan(&totalStock)
 
-	isOnline := s.WarehouseOnline && time.Now().After(s.WarehouseCrashUntil)
+	var eventLog []EventLogEntry
+	rows, err := s.db.Query(`SELECT id, timestamp, type, event, latency_ms, success, node_from, node_to FROM event_log ORDER BY timestamp DESC LIMIT 50`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			e := EventLogEntry{}
+			rows.Scan(&e.ID, &e.Timestamp, &e.Type, &e.Event, &e.LatencyMs, &e.Success, &e.NodeFrom, &e.NodeTo)
+			eventLog = append(eventLog, e)
+		}
+	}
+
+	var loadResults []LoadTestResult
+	lrows, err := s.db.Query(`SELECT load_level, protocol, avg_latency_ms, max_latency_ms, min_latency_ms, success_rate, throughput_rps, timestamp FROM load_test_results ORDER BY timestamp DESC LIMIT 20`)
+	if err == nil {
+		defer lrows.Close()
+		for lrows.Next() {
+			r := LoadTestResult{}
+			lrows.Scan(&r.LoadLevel, &r.Protocol, &r.AvgLatencyMs, &r.MaxLatencyMs, &r.MinLatencyMs, &r.SuccessRate, &r.ThroughputRPS, &r.Timestamp)
+			loadResults = append(loadResults, r)
+		}
+	}
 
 	return MetricsSnapshot{
-		TotalOrders:     len(s.Orders),
-		TotalShipments:  len(s.Shipments),
-		TotalStockItems: len(s.Stock),
-		WarehouseOnline: isOnline,
-		RPCCallCount:    s.RPCCallCount,
+		TotalOrders:     totalOrders,
+		TotalShipments:  totalShipments,
+		TotalStockItems: totalStock,
+		WarehouseOnline: s.IsWarehouseOnline(),
+		RPCCallCount:    rpcCount,
 		RPCAvgLatencyMs: rpcAvg,
-		RPCErrorCount:   s.RPCErrorCount,
-		MOCEventCount:   s.MOCEventCount,
+		RPCErrorCount:   rpcErr,
+		MOCEventCount:   mocCount,
 		MOCAvgLatencyMs: mocAvg,
-		MOCQueueDepth:   s.MOCQueueDepth,
-		MOCRetryCount:   s.MOCRetryCount,
-		MOCDLQCount:     s.MOCDLQCount,
-		EventLog:        logs,
-		LoadTestResults: results,
+		MOCQueueDepth:   mocQD,
+		MOCRetryCount:   mocRetry,
+		MOCDLQCount:     mocDLQ,
+		EventLog:        eventLog,
+		LoadTestResults: loadResults,
 		Timestamp:       time.Now(),
 	}
 }
