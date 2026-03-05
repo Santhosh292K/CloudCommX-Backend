@@ -5,7 +5,11 @@ import (
 	"net/http"
 	"os"
 
+	"cloudcommx/backend/internal/eventbus"
 	"cloudcommx/backend/internal/httpapi"
+	"cloudcommx/backend/internal/nodes/analytics"
+	"cloudcommx/backend/internal/nodes/shipment"
+	"cloudcommx/backend/internal/nodes/warehouse"
 )
 
 func main() {
@@ -14,14 +18,26 @@ func main() {
 		port = "8080"
 	}
 
+	// Start the MOC event bus dispatcher
+	bus := eventbus.Global()
+	bus.Start()
+
+	// Register all MOC event handlers (consumers) for each node
+	warehouse.RegisterEventHandlers()
+	shipment.RegisterEventHandlers()
+	analytics.RegisterEventHandlers()
+
 	srv := &http.Server{
 		Addr:    ":" + port,
 		Handler: httpapi.NewRouter(),
 	}
 
-	log.Printf("cloudcommx backend listening on http://localhost:%s", port)
+	log.Printf("🚀 CloudCommX backend running on http://localhost:%s", port)
+	log.Printf("📦 Nodes: Order Management | Warehouse | Shipment & Tracking | Analytics")
+	log.Printf("🔗 RPC endpoints: /api/orders (stock check) | /api/shipments (approval)")
+	log.Printf("📨 MOC events:    OrderCreated | StockUpdated | ShipmentDispatched | DeliveryCompleted")
+
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
 }
-
