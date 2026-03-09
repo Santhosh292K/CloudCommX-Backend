@@ -55,7 +55,8 @@ func (b *EventBus) Subscribe(eventType string, handler Handler) {
 }
 
 // Publish sends an event to the bus (MOC producer) - NON-BLOCKING
-func (b *EventBus) Publish(eventType string, payload interface{}) {
+// Returns true if the message was queued, false if the queue was full and the message was dropped.
+func (b *EventBus) Publish(eventType string, payload interface{}) bool {
 	msg := Message{
 		ID:        uuid.New().String(),
 		Type:      eventType,
@@ -66,13 +67,14 @@ func (b *EventBus) Publish(eventType string, payload interface{}) {
 	s := store.Global()
 	s.IncrQueueDepth()
 
-	// Non-blocking send — if channel full, drop gracefully
 	select {
 	case b.queue <- msg:
 		log.Printf("[MOC] Published event: %s (id=%s)", eventType, msg.ID)
+		return true
 	default:
 		log.Printf("[MOC] Queue full! Dropping event: %s", eventType)
 		s.DecrQueueDepth()
+		return false
 	}
 }
 

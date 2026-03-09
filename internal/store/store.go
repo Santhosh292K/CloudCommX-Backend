@@ -109,15 +109,8 @@ type LoadTestResult struct {
 type Store struct {
 	db *sql.DB
 
-	mu              sync.Mutex
-	rpcCallCount    int64
-	rpcTotalLatency int64
-	rpcErrorCount   int64
-	mocEventCount   int64
-	mocTotalLatency int64
-	mocRetryCount   int64
-	mocDLQCount     int64
-	mocQueueDepth   int
+	mu            sync.Mutex
+	mocQueueDepth int
 }
 
 var global *Store
@@ -351,26 +344,29 @@ func (s *Store) GetWarehouseCrashUntil() time.Time {
 }
 
 func (s *Store) RecordRPCCall(latencyMs int64, success bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.rpcCallCount++
-	s.rpcTotalLatency += latencyMs
+	errInc := int64(0)
 	if !success {
-		s.rpcErrorCount++
+		errInc = 1
 	}
+	s.db.Exec(
+		`UPDATE metrics SET rpc_call_count=rpc_call_count+1, rpc_total_latency=rpc_total_latency+$1, rpc_error_count=rpc_error_count+$2 WHERE id=1`,
+		latencyMs, errInc,
+	)
 }
 
 func (s *Store) RecordMOCEvent(latencyMs int64, retry bool, dlq bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.mocEventCount++
-	s.mocTotalLatency += latencyMs
+	retryInc := int64(0)
 	if retry {
-		s.mocRetryCount++
+		retryInc = 1
 	}
+	dlqInc := int64(0)
 	if dlq {
-		s.mocDLQCount++
+		dlqInc = 1
 	}
+	s.db.Exec(
+		`UPDATE metrics SET moc_event_count=moc_event_count+1, moc_total_latency=moc_total_latency+$1, moc_retry_count=moc_retry_count+$2, moc_dlq_count=moc_dlq_count+$3 WHERE id=1`,
+		latencyMs, retryInc, dlqInc,
+	)
 }
 
 func (s *Store) AppendEventLog(entry EventLogEntry) {
@@ -388,14 +384,19 @@ func (s *Store) AppendLoadTestResult(result LoadTestResult) {
 }
 
 func (s *Store) GetMetrics() MetricsSnapshot {
+	var rpcCount, rpcTotal, rpcErr int64
+	s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(latency_ms),0), COUNT(*) FILTER (WHERE success=false) FROM event_log WHERE type='RPC'`).
+		Scan(&rpcCount, &rpcTotal, &rpcErr)
+
+	var mocCount, mocTotal int64
+	s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(latency_ms),0) FROM event_log WHERE type='MOC'`).
+		Scan(&mocCount, &mocTotal)
+
+	var mocRetry, mocDLQ int64
+	s.db.QueryRow(`SELECT moc_retry_count, moc_dlq_count FROM metrics WHERE id=1`).
+		Scan(&mocRetry, &mocDLQ)
+
 	s.mu.Lock()
-	rpcCount := s.rpcCallCount
-	rpcTotal := s.rpcTotalLatency
-	rpcErr := s.rpcErrorCount
-	mocCount := s.mocEventCount
-	mocTotal := s.mocTotalLatency
-	mocRetry := s.mocRetryCount
-	mocDLQ := s.mocDLQCount
 	mocQD := s.mocQueueDepth
 	s.mu.Unlock()
 

@@ -3,16 +3,14 @@ package analytics
 import (
 	"encoding/json"
 	"math"
-	"math/rand"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloudcommx/backend/internal/eventbus"
 	"cloudcommx/backend/internal/rpc"
 	"cloudcommx/backend/internal/store"
-
-	"github.com/google/uuid"
 )
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
@@ -39,13 +37,7 @@ func GetComparison(w http.ResponseWriter, r *http.Request) {
 	m := s.GetMetrics()
 
 	rpcAvg := m.RPCAvgLatencyMs
-	if rpcAvg == 0 {
-		rpcAvg = 45 // default seed
-	}
 	mocAvg := m.MOCAvgLatencyMs
-	if mocAvg == 0 {
-		mocAvg = 8 // default seed
-	}
 
 	comparison := map[string]interface{}{
 		"rpc": map[string]interface{}{
@@ -113,47 +105,40 @@ func RunLoadTest(w http.ResponseWriter, r *http.Request) {
 		"rpc_result": rpcResult,
 		"moc_result": mocResult,
 		"summary": map[string]interface{}{
-			"rpc_faster_by_ms": 0,
+			"rpc_avg_ms":       math.Round(rpcResult.AvgLatencyMs*100) / 100,
+			"moc_avg_ms":       math.Round(mocResult.AvgLatencyMs*1000) / 1000,
 			"moc_faster_by_ms": math.Round((rpcResult.AvgLatencyMs-mocResult.AvgLatencyMs)*100) / 100,
 			"rpc_success_rate": rpcResult.SuccessRate,
 			"moc_success_rate": mocResult.SuccessRate,
+			"rpc_dropped":      int64(req.LoadLevel) - int64(rpcResult.SuccessRate/100*float64(req.LoadLevel)),
+			"moc_dropped":      int64(req.LoadLevel) - int64(mocResult.SuccessRate/100*float64(req.LoadLevel)),
 		},
 	})
 }
 
 func runRPCLoadTest(n int) store.LoadTestResult {
 	var wg sync.WaitGroup
-	latencies := make([]float64, 0, n)
-	var mu sync.Mutex
-	successes := 0
+	latencies := make([]float64, n)
+	var failCount int64
 
 	start := time.Now()
 	for i := 0; i < n; i++ {
 		wg.Add(1)
-		go func() {
+		go func(idx int) {
 			defer wg.Done()
 			callStart := time.Now()
-			// Simulate RPC: base 30ms + jitter 50ms + contention at high load
-			baseDelay := 30 + rand.Intn(50)
-			contentionDelay := (n / 100) * 2 // adds 2ms per 100 concurrent
-			time.Sleep(time.Duration(baseDelay+contentionDelay) * time.Millisecond)
-			latency := float64(time.Since(callStart).Milliseconds())
-			mu.Lock()
-			latencies = append(latencies, latency)
-			if rand.Float64() > 0.05 { // 95% success rate base
-				successes++
+			_, err := rpc.CheckStock("Laptop Pro X1", 1)
+			latencies[idx] = float64(time.Since(callStart).Milliseconds())
+			if err != nil {
+				atomic.AddInt64(&failCount, 1)
 			}
-			mu.Unlock()
-		}()
+		}(i)
 	}
 	wg.Wait()
 	elapsed := time.Since(start).Seconds()
 
+	successes := int64(n) - failCount
 	avg, maxL, minL := calcStats(latencies)
-	s := store.Global()
-	for _, l := range latencies {
-		s.RecordRPCCall(int64(l), true)
-	}
 
 	return store.LoadTestResult{
 		LoadLevel:     n,
@@ -168,51 +153,32 @@ func runRPCLoadTest(n int) store.LoadTestResult {
 }
 
 func runMOCLoadTest(n int) store.LoadTestResult {
-	var wg sync.WaitGroup
+	bus := eventbus.Global()
 	latencies := make([]float64, 0, n)
-	var mu sync.Mutex
-	successes := 0
+	dropped := 0
 
 	start := time.Now()
 	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			callStart := time.Now()
-			// MOC: fast publish (2-15ms) + async processing, no blocking on consumer
-			publishDelay := 2 + rand.Intn(13)
-			time.Sleep(time.Duration(publishDelay) * time.Millisecond)
-			latency := float64(time.Since(callStart).Milliseconds())
-			mu.Lock()
-			latencies = append(latencies, latency)
-			if rand.Float64() > 0.02 { // 98% success (retries help!)
-				successes++
-			}
-			mu.Unlock()
-
-			// Record to MOC metrics
-			store.Global().RecordMOCEvent(int64(latency), false, false)
-			store.Global().AppendEventLog(store.EventLogEntry{
-				ID:        uuid.New().String(),
-				Timestamp: time.Now(),
-				Type:      "MOC",
-				Event:     "LoadTest",
-				LatencyMs: int64(latency),
-				Success:   true,
-				NodeFrom:  "Analytics",
-				NodeTo:    "EventBus",
-			})
-		}(i)
+		callStart := time.Now()
+		ok := bus.Publish(eventbus.EventOrderCreated, map[string]interface{}{
+			"load_test": true,
+			"index":     i,
+		})
+		latency := float64(time.Since(callStart).Nanoseconds()) / 1e6
+		latencies = append(latencies, latency)
+		if !ok {
+			dropped++
+		}
 	}
-	wg.Wait()
 	elapsed := time.Since(start).Seconds()
 
+	successes := n - dropped
 	avg, maxL, minL := calcStats(latencies)
 
 	return store.LoadTestResult{
 		LoadLevel:     n,
 		Protocol:      "MOC",
-		AvgLatencyMs:  math.Round(avg*100) / 100,
+		AvgLatencyMs:  math.Round(avg*1000) / 1000,
 		MaxLatencyMs:  maxL,
 		MinLatencyMs:  minL,
 		SuccessRate:   math.Round(float64(successes)/float64(n)*10000) / 100,

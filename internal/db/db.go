@@ -81,6 +81,17 @@ func Migrate(database *sql.DB) error {
 			throughput_rps FLOAT NOT NULL,
 			timestamp TIMESTAMPTZ NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS metrics (
+			id INT PRIMARY KEY DEFAULT 1,
+			rpc_call_count BIGINT NOT NULL DEFAULT 0,
+			rpc_total_latency BIGINT NOT NULL DEFAULT 0,
+			rpc_error_count BIGINT NOT NULL DEFAULT 0,
+			moc_event_count BIGINT NOT NULL DEFAULT 0,
+			moc_total_latency BIGINT NOT NULL DEFAULT 0,
+			moc_retry_count BIGINT NOT NULL DEFAULT 0,
+			moc_dlq_count BIGINT NOT NULL DEFAULT 0
+		)`,
+		`INSERT INTO metrics (id) VALUES (1) ON CONFLICT (id) DO NOTHING`,
 	}
 	for _, stmt := range stmts {
 		if _, err := database.Exec(stmt); err != nil {
@@ -89,93 +100,3 @@ func Migrate(database *sql.DB) error {
 	}
 	return nil
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
